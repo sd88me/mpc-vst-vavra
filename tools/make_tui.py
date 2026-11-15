@@ -491,6 +491,9 @@ def keyboard(pg):
     t = A.text_img("FAVOURITE NAME", 22, A.ON_BLUE, slant=0.2)
     panel.alpha_composite(t, (52, 52 - t.height // 2))
     d.rounded_rectangle((300, 24, 1232, 80), 7, fill=A.CREAM + (255,), outline=A.BLUE_DK + (255,), width=2)
+    max_chars = int(re.search(r"kFavNameMax = (\d+)", open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../src/params_gen.h")).read()).group(1))   # the limit the plugin enforces
+    mx = A.text_img("MAX %d CHARS" % max_chars, 16, A.BLUE_DK, slant=0.0)
+    panel.alpha_composite(mx, (1220 - mx.width, 52 - mx.height // 2))
     pg.overlay.append(entry("kb panel", "Image", {"version": 2, "imageType": "Regular", "colour": "0", "image": save(panel.convert("RGB"), "kb_panel.png")},
                             "0 0 1280 628", ind=ind))
     pg.overlay.append(entry("kb name", "Label", {"version": 1, "textStyle": text_style(46, hexcol(A.INK), "left verticallyCentred", "Bold"),
