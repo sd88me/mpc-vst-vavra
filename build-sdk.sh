@@ -1,92 +1,124 @@
 #!/usr/bin/env bash
-# Build Vavra 2 (the native front end src/VavraPlugin.cpp around the engine) into build/sdk/"sd88me - VST - Vavra"/ (arm64 only, Gen2:
-# the DSP emulator's JIT has no 32-bit ARM backend, and its interpreter cannot run a microQ in real time). The engine archive comes from
-# ./build.sh engine aarch64 (Docker, gcc); the front end is compiled in the same image against the plugin framework headers. The 1.x
-# wrapper build is still ./build.sh.
-#   ./build-sdk.sh            gen params, engine archive, plugin .so, folder (plugin.json, version.xml, Plugin Skins, vavra/roms, vavra/banks)
-#   ./build-sdk.sh test       tests/run.sh (ASan/UBSan, your ROM) + the builder's host_sim on a native build
-#   ./build-sdk.sh beta       the same as "Vavra 2 Beta" (uid VavB): installs next to the release; carries your ROM, sound sets and name cache
-# MPC_SDK: the plugin builder checkout. MPC_VST: mpc-vst-plugins (wrapper/engine.h). VAVRA_ROMS / VAVRA_BANKS: default ./data/roms, ./data/banks.
+# Build or test the ARM64 Vavra instrument with the bundled MPC Plugin SDK.
 set -euo pipefail
 cd "$(dirname "$0")"
-SDK="${MPC_SDK:-$HOME/mpc-plugin-builder-sdk}"
-MV="${MPC_VST:-$HOME/mpc-vst-plugins}"
-[ -f "$SDK/framework/mpc_plugin.h" ] || { echo "need the plugin builder (MPC_SDK, now $SDK)" >&2; exit 1; }
-[ -f "$MV/wrapper/engine.h" ] || { echo "need mpc-vst-plugins (MPC_VST, now $MV)" >&2; exit 1; }
-IMAGE=xenia-a64-builder          # the 1.x build's image (scripts/Dockerfile): Debian bookworm, glibc 2.36
-NAME="Vavra"; UID_="'V','a','v','Q'"; UIDS=VavQ; SLUG=vavra
-if [ "${1:-}" = beta ]; then NAME="Vavra 2 Beta"; UID_="'V','a','v','B'"; UIDS=VavB; SLUG=vavra2beta; fi
-FOLDER="build/sdk/sd88me - VST - $NAME"
+SDK="$(cd -- "${MPC_SDK:-$PWD/vendor/mpc-plugin-builder-sdk}" && pwd)"
+export MPC_VST="$(cd -- "${MPC_VST:-$HOME/mpc-vst-plugins}" && pwd)"
+export MPC_SDK="$SDK"
+IMAGE=xenia-a64-builder
+NAME=Vavra; UID_=VavQ; SLUG=vavra; BETA=OFF; BUILD=build/a64-sdk
+case "${1:-all}" in
+  all|test) ;;
+  beta) NAME="Vavra 2 Beta"; UID_=VavB; SLUG=vavra2beta; BETA=ON; BUILD=build/a64-sdk-beta ;;
+  *) echo "usage: $0 [all|test|beta]" >&2; exit 1 ;;
+esac
+VERSION="${2:-$(python3 -c 'import json; print(json.load(open("plugin.json"))["version"])')}"
+SMALL_DSP_RINGS="${VAVRA_SMALL_DSP_RINGS:-ON}"
+DSP_RING_FRAMES="${VAVRA_DSP_RING_FRAMES:-}"
+COMPACT_DSP_FRAMES="${VAVRA_COMPACT_DSP_FRAMES:-OFF}"
+VERSION_CODE=$(python3 - "$VERSION" <<'PY'
+import re, sys
+version = sys.argv[1]
+if not re.fullmatch(r"(?:0|[1-9][0-9]{0,2})\.(?:0|[1-9][0-9]?)\.(?:0|[1-9][0-9]?)", version):
+    sys.exit("Expected a version in major.minor.patch format")
+major, minor, patch = map(int, version.split("."))
+print(major * 10000 + minor * 100 + patch)
+PY
+)
+echo "MPC Plugin SDK $(cat "$SDK/VERSION") ($SDK)"
 python3 tools/gen_sdk_params.py
 
-libs() { local B="$1" l; for l in libvavra_dsp.a mqLib/libmqLib.a wLib/libwLib.a hardwareLib/libhardwareLib.a mc68k/lib68kEmu.a synthLib/libsynthLib.a \
-  baseLib/libbaseLib.a libresample/libresample.a dsp56kEmu/libdsp56kEmu.a dsp56kBase/libdsp56kBase.a asmjit/libasmjit.a vtuneSdk/libvtuneSdk.a; do printf '%s ' "$B/$l"; done; }
-
 if [ "${1:-}" = test ]; then
-  tests/run.sh
-  # host_sim (needs glibc >= 2.38): a plain native build, a scratch plugin folder with your ROM
-  mkdir -p build/sdk-native
-  g++ -std=c++17 -O2 -g -fPIC -shared -fvisibility=hidden -I"$SDK/framework" -I"$MV/wrapper" -Isrc -o build/sdk-native/vavra.so src/VavraPlugin.cpp \
-    -Wl,--start-group $(libs build/x86) -Wl,--end-group -lpthread -ldl -lm
+  VAVRA_VERSION_CODE="$VERSION_CODE" tests/run.sh
+  NATIVE=build/sdk-native
+  cmake -S . -B "$NATIVE" -G Ninja -DCMAKE_BUILD_TYPE=Release -DMPC_VST="$MPC_VST" -DMPC_SDK="$SDK" \
+    -DVAVRA_BETA=OFF -DVAVRA_VERSION="$VERSION_CODE" \
+    -DVAVRA_SMALL_DSP_RINGS="$SMALL_DSP_RINGS" -DVAVRA_DSP_RING_FRAMES="$DSP_RING_FRAMES" \
+    -DVAVRA_COMPACT_DSP_FRAMES="$COMPACT_DSP_FRAMES"
+  cmake --build "$NATIVE" --target vavra_plugin -j"$(nproc)"
   scratch="$(mktemp -d)"; trap 'rm -rf "$scratch"' EXIT
-  mkdir -p "$scratch/vavra"; cp -r "${VAVRA_ROMS:-data/roms}" "$scratch/vavra/roms"; cp plugin.json "$scratch/"
-  [ -f data/sounds.dat ] && cp data/sounds.dat "$scratch/vavra/"
-  HS="$SDK/.sdk-tools/host_sim"
-  if [ ! -x "$HS" ]; then   # built on first use, as the SDK's build.py does
-    mkdir -p "$SDK/.sdk-tools"
-    g++ -std=c++17 -O2 -I"$SDK/framework" -I"$SDK/tools/host-sim" -o "$HS" "$SDK/tools/host-sim/host_sim.cpp" -ldl -lpthread -lm
-  fi
-  # dump: the JSON only (the emulator logs to stdout as it boots)
-  MPC_PLUGIN_FOLDER="$scratch" VAVRA_LOG=/dev/null "$HS" build/sdk-native/vavra.so dump 2>/dev/null | python3 -c '
+  mkdir -p "$scratch/vavra"; cp -r "${VAVRA_ROMS:-data/roms}" "$scratch/vavra/roms"
+  python3 - "$VERSION" "$scratch/plugin.json" <<'PY'
 import json, sys
-t = sys.stdin.read(); d = json.JSONDecoder()
+from pathlib import Path
+manifest = json.loads(Path('plugin.json').read_text(encoding='utf-8'))
+manifest['version'] = sys.argv[1]
+Path(sys.argv[2]).write_text(json.dumps(manifest), encoding='utf-8')
+PY
+  if [ -f data/sounds.dat ]; then cp data/sounds.dat "$scratch/vavra/"; fi
+  if [ -d "${VAVRA_BANKS:-data/banks}" ]; then cp -r "${VAVRA_BANKS:-data/banks}" "$scratch/vavra/banks"; fi
+  HS="$NATIVE/host_sim"
+  g++ -std=c++17 -O2 -I"$SDK/framework" -o "$HS" "$SDK/tools/host-sim/host_sim.cpp" -ldl -lpthread -lm
+  export MPC_PLUGIN_FOLDER="$scratch" VAVRA_LOG=/dev/null
+  "$HS" "$NATIVE/vavra.so" dump | python3 -c '
+import json, sys
+t = sys.stdin.read()
 for i, c in enumerate(t):
-    if c in "{[":
-        try: obj, _ = d.raw_decode(t[i:]); break
-        except ValueError: pass
-else: sys.exit("host_sim dump: no JSON in its output")
-json.dump(obj, sys.stdout, indent=1)' > build/sdk-native/params.json
-  MPC_PLUGIN_FOLDER="$scratch" VAVRA_LOG=/dev/null "$HS" build/sdk-native/vavra.so test --notes 60,64,67 --wav build/sdk-native/test.wav 2>&1 \
-    | grep -v -E 'MIPS:|^ |Recv:|_log@|operator\(\)|Latency|Resampler|thread priority|Boot using'
-  exit "${PIPESTATUS[0]}"
+    if c == "{":
+        try: obj, _ = json.JSONDecoder().raw_decode(t[i:])
+        except ValueError: continue
+        if isinstance(obj, dict) and "params" in obj: break
+else: sys.exit("host_sim dump: no parameter JSON in its output")
+json.dump(obj, sys.stdout, indent=2)' > "$NATIVE/params.json"
+  "$HS" "$NATIVE/vavra.so" test --notes 60,64,67 --wav "$NATIVE/test.wav"
+  exit
 fi
 
-./build.sh engine aarch64      # vst/build/engine/libvavra_all.a, from build/a64 (always rebuilt here: the 1.x x86 test writes the same path)
-rm -rf "$FOLDER"; mkdir -p "$FOLDER/VST" "$FOLDER/Plugin Skins" "$FOLDER/vavra/roms" "$FOLDER/vavra/banks"
-docker image inspect $IMAGE >/dev/null 2>&1 || docker build -q -t $IMAGE -f scripts/Dockerfile scripts
-docker run --rm -u "$(id -u):$(id -g)" -v "$PWD":/b -v "$SDK":/sdk:ro -v "$MV":/mv:ro -w /b $IMAGE aarch64-linux-gnu-g++ \
-  -std=c++17 -O2 -fPIC -shared -fvisibility=hidden -fvisibility-inlines-hidden -fno-gnu-unique -ffunction-sections -fdata-sections \
-  -Wall -Wextra -Wno-format-truncation -mcpu=cortex-a76 -I/sdk/framework -I/mv/wrapper -Isrc \
-  -DVAVRA_NAME="\"$NAME\"" -DVAVRA_UID="$UID_" \
-  -o "$FOLDER/VST/$SLUG-arm64.so" src/VavraPlugin.cpp vst/build/engine/libvavra_all.a \
-  -Wl,--gc-sections -Wl,--version-script=/sdk/tools/exports.map -Wl,--exclude-libs,ALL -static-libstdc++ -static-libgcc -ldl -lpthread -lm
-# the Live III has glibc 2.39; the image's is 2.36: check the newest symbol the .so needs, and that it exports only the entry point
-newest=$(readelf -V "$FOLDER/VST/$SLUG-arm64.so" | grep -o 'GLIBC_[0-9.]*' | sort -t. -k1,1 -k2,2n -V | tail -1)
-echo "newest glibc symbol: $newest"
-exports=$(readelf --dyn-syms -W "$FOLDER/VST/$SLUG-arm64.so" | awk '$5=="GLOBAL" && $7!="UND" {print $8}' | sort | tr '\n' ' ')
-echo "exports: $exports"
-python3 - "$NAME" "$SLUG" "$UIDS" "$FOLDER" <<'PY'
+case "${VAVRA_THEMES:-microq,alt,phoenix}" in
+  microq,alt,phoenix) SDK_OUT=build/sdk ;;
+  microq|alt|phoenix) SDK_OUT="build/sdk-$VAVRA_THEMES" ;;
+  *) echo "VAVRA_THEMES must name one of microq, alt, phoenix, or all three in that order" >&2; exit 1 ;;
+esac
+case "${VAVRA_SKIN_ANIMATION:-full}" in
+  full) ;;
+  reduced) SDK_OUT="$SDK_OUT-reduced-animation" ;;
+  *) echo "VAVRA_SKIN_ANIMATION must be full or reduced" >&2; exit 1 ;;
+esac
+FOLDER="$SDK_OUT/sd88me - VST - $NAME"
+if [ -n "${MPC_TOOLCHAIN:-}" ]; then
+  BUILD="build/local-$(basename "$BUILD")"
+  cmake -S . -B "$BUILD" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$MPC_TOOLCHAIN" \
+    -DCMAKE_BUILD_TYPE=Release -DMPC_VST="$MPC_VST" -DMPC_SDK="$SDK" -DVAVRA_BETA="$BETA" -DVAVRA_VERSION="$VERSION_CODE" \
+    -DVAVRA_SMALL_DSP_RINGS="$SMALL_DSP_RINGS" -DVAVRA_DSP_RING_FRAMES="$DSP_RING_FRAMES" \
+    -DVAVRA_COMPACT_DSP_FRAMES="$COMPACT_DSP_FRAMES"
+  cmake --build "$BUILD" --target vavra_plugin --parallel
+else
+  docker image inspect "$IMAGE" >/dev/null 2>&1 || docker build -q -t "$IMAGE" -f scripts/Dockerfile scripts
+  docker run --rm -u "$(id -u):$(id -g)" -v "$PWD":/b -v "$SDK":/sdk:ro -v "$MPC_VST":/mv:ro -w /b "$IMAGE" bash -euc '
+    cmake -S . -B "$1" -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/aarch64-toolchain.cmake \
+      -DCMAKE_BUILD_TYPE=Release -DMPC_VST=/mv -DMPC_SDK=/sdk -DVAVRA_BETA="$2" -DVAVRA_VERSION="$3" \
+      -DVAVRA_SMALL_DSP_RINGS="$4" -DVAVRA_DSP_RING_FRAMES="$5" -DVAVRA_COMPACT_DSP_FRAMES="$6"
+    cmake --build "$1" --target vavra_plugin -j"$(nproc)"' bash "$BUILD" "$BETA" "$VERSION_CODE" \
+    "$SMALL_DSP_RINGS" "$DSP_RING_FRAMES" "$COMPACT_DSP_FRAMES"
+fi
+
+rm -rf "$FOLDER"
+mkdir -p "$FOLDER/VST"
+cp "$BUILD/vavra.so" "$FOLDER/VST/$SLUG-arm64.so"
+python3 - "$NAME" "$SLUG" "$UID_" "$VERSION" "$FOLDER" <<'PY'
 import json, sys
-name, slug, uid, folder = sys.argv[1:]
-m = json.load(open("plugin.json"))
-m.update(name=name, uid=uid, file64="VST/%s-arm64.so" % slug)
-json.dump(m, open(folder + "/plugin.json", "w"), indent=2)
-open(folder + "/version.xml", "w").write('<?xml version="1.0" encoding="utf-8"?>\n<plugincontent version="1.0">\n    <version>%s.0</version>\n    <uiversion>0.1.0.0</uiversion>\n</plugincontent>\n' % m["version"])
+from pathlib import Path
+name, slug, uid, version, folder = sys.argv[1:]
+folder = Path(folder)
+manifest = json.loads(Path('plugin.json').read_text(encoding='utf-8'))
+manifest.update(name=name, uid=uid, version=version, file64=f'VST/{slug}-arm64.so')
+(folder / 'plugin.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+(folder / 'version.xml').write_text(
+    '<?xml version="1.0" encoding="utf-8"?>\n<plugincontent version="1.0">\n'
+    f'    <version>{version}.0</version>\n    <uiversion>0.1.0.0</uiversion>\n</plugincontent>\n', encoding='utf-8')
 PY
-cp release/vavra/roms/PUT_MICROQ_ROM_HERE.txt "$FOLDER/vavra/roms/"; cp release/vavra/banks/PUT_SOUND_SETS_HERE.txt "$FOLDER/vavra/banks/"; cp LICENSE CREDITS.md "$FOLDER/"
-# a beta for the device gets your ROM, sound sets and the name cache inside its folder (mpc_remote.py update replaces the whole folder); never a release
-if [ "${1:-}" = beta ]; then
-  [ -d "${VAVRA_ROMS:-data/roms}" ] && cp "${VAVRA_ROMS:-data/roms}"/* "$FOLDER/vavra/roms/"
-  [ -d "${VAVRA_BANKS:-data/banks}" ] && cp -r "${VAVRA_BANKS:-data/banks}"/. "$FOLDER/vavra/banks/"
-  [ -f data/sounds.dat ] && cp data/sounds.dat "$FOLDER/vavra/"
+cp -r release/vavra "$FOLDER/"
+cp LICENSE CREDITS.md "$FOLDER/"
+cp "$SDK/LICENSE" "$FOLDER/MPC-Plugin-SDK-LICENSE.txt"
+if [ "$BETA" = ON ]; then
+  if [ -d "${VAVRA_ROMS:-data/roms}" ]; then cp -r "${VAVRA_ROMS:-data/roms}/." "$FOLDER/vavra/roms/"; fi
+  if [ -d "${VAVRA_BANKS:-data/banks}" ]; then cp -r "${VAVRA_BANKS:-data/banks}/." "$FOLDER/vavra/banks/"; fi
+  if [ -f data/sounds.dat ]; then cp data/sounds.dat "$FOLDER/vavra/"; fi
 fi
-# the native skin from tools/make_tui.py (skins/). Until it exists: the released 0.1.0 skin from the 1.x build (vst/build/skin, ./build.sh),
-# which binds the same parameter indices (its popups bind the old flags, now inert). The builder's gen_ui cannot page 583 parameters.
-if [ -f tools/make_tui.py ]; then python3 tools/make_tui.py; fi
-if [ -d skins ]; then cp -r skins/. "$FOLDER/Plugin Skins/"
-elif [ -d "vst/build/skin/sd88me - VST - Vavra/Plugin Skins" ]; then
-  echo "note: no skins/ yet, using the 1.x skin"; cp -r "vst/build/skin/sd88me - VST - Vavra/Plugin Skins/." "$FOLDER/Plugin Skins/"
-else echo "no skin: run tools/make_tui.py or ./build.sh once" >&2; exit 1
+VAVRA_SKIN_OUT="$FOLDER/Plugin Skins" python3 tools/make_tui.py
+if [ "$BETA" = ON ]; then
+  python3 tools/validate_sdk.py "$FOLDER"
+else
+  python3 tools/validate_sdk.py --public "$FOLDER"
 fi
-python3 "$SDK/tools/validate.py" "$FOLDER" || true
 echo "built: $FOLDER"

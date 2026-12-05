@@ -104,10 +104,15 @@ int main(int argc, char **argv) {
     CHECK(get(e, i, "F1Cutoff") == "10" && cut != "", "F1Cutoff %s -> %s", cut.c_str(), get(e, i, "F1Cutoff").c_str());
     e->midi(i, on, 3);
     double dark = render_rms(e, i, secs);
+    e->midi(i, off, 3);
+    render_rms(e, i, 0.3);
+    // The Init Sound fixture applies this edit on the next attack.
     e->set_param(i, "F1Cutoff", "127");
+    render_rms(e, i, 0.3);
+    e->midi(i, on, 3);
     double open = render_rms(e, i, secs);
     e->midi(i, off, 3);
-    CHECK(fabs(dark - open) > 1e-4, "cutoff 10 rms %.4f, cutoff 127 rms %.4f", dark, open);
+    CHECK(fabs(dark - open) > 1e-4, "fresh notes at cutoff 10 (rms %.4f) and 127 (rms %.4f)", dark, open);
     // a bit field: UnisonoCount shares its byte with VoiceMode
     const std::string vm = get(e, i, "VoiceMode");
     e->set_param(i, "UnisonoCount", "2");

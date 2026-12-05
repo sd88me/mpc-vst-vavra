@@ -4,14 +4,18 @@
 # ./data/banks). VAVRA_NAME: the build's name (beta tests).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-SDK="${MPC_SDK:-$HOME/mpc-plugin-builder-sdk}"
+SDK="${MPC_SDK:-$PWD/vendor/mpc-plugin-builder-sdk}"
 MV="${MPC_VST:-$HOME/mpc-vst-plugins}"
-ROMS="$(cd "${VAVRA_ROMS:-data/roms}" && pwd)"
+ROMS="${VAVRA_ROMS:-data/roms}"
+[ -d "$ROMS" ] || { echo "microQ ROM directory missing: $ROMS (set VAVRA_ROMS)" >&2; exit 1; }
+ROMS="$(cd -- "$ROMS" && pwd)"
 python3 tools/gen_sdk_params.py >/dev/null
 # A project chunk saved by the released 0.1.0 build, made from that build's own code and your ROM (not committed: it holds a ROM sound).
 [ -f tests/data/legacy-0.1.0.chunk ] || VAVRA_ROMS="$ROMS" tests/make_legacy_chunk.sh >/dev/null 2>&1
 # the engine (unsanitised, Release) for x86, in its own build dir: vst/build/engine/ holds the aarch64 archive
-cmake -S . -B build/x86 -G Ninja -DCMAKE_BUILD_TYPE=Release -DMPC_VST="$MV" >/dev/null
+cmake -S . -B build/x86 -G Ninja -DCMAKE_BUILD_TYPE=Release -DMPC_VST="$MV" -DMPC_SDK="$SDK" \
+  -DVAVRA_SMALL_DSP_RINGS="${VAVRA_SMALL_DSP_RINGS:-ON}" -DVAVRA_DSP_RING_FRAMES="${VAVRA_DSP_RING_FRAMES:-}" \
+  -DVAVRA_COMPACT_DSP_FRAMES="${VAVRA_COMPACT_DSP_FRAMES:-OFF}" >/dev/null
 cmake --build build/x86 --target vavra_dsp -j"$(nproc)" > build/engine-x86.log 2>&1 || { grep -E "error" build/engine-x86.log | head -20; exit 1; }
 B=build/x86; libs=""
 for l in libvavra_dsp.a mqLib/libmqLib.a wLib/libwLib.a hardwareLib/libhardwareLib.a mc68k/lib68kEmu.a synthLib/libsynthLib.a baseLib/libbaseLib.a \
@@ -19,8 +23,10 @@ for l in libvavra_dsp.a mqLib/libmqLib.a wLib/libwLib.a hardwareLib/libhardwareL
 T=build/test; mkdir -p "$T"
 S="-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -O1 -g -std=c++17 -pthread"
 N="${VAVRA_NAME:-Vavra}"
-g++ $S -Wall -Wextra -DVAVRA_TEST -DVAVRA_NAME="\"$N\"" -I"$SDK/framework" -I"$MV/wrapper" -Isrc -c src/VavraPlugin.cpp -o "$T/plugin.o"
-g++ $S -DVAVRA_EXPECT_NAME="\"$N\"" -I"$SDK/framework" -Isrc -c tests/host_test.cpp -o "$T/host_test.o"
+version_flag=()
+if [ -n "${VAVRA_VERSION_CODE:-}" ]; then version_flag=(-DVAVRA_VERSION="$VAVRA_VERSION_CODE"); fi
+g++ $S -Wall -Wextra -DVAVRA_TEST -DVAVRA_NAME="\"$N\"" "${version_flag[@]}" -I"$SDK/framework" -I"$MV/wrapper" -Isrc -c src/VavraPlugin.cpp -o "$T/plugin.o"
+g++ $S -DVAVRA_EXPECT_VERSION="${VAVRA_VERSION_CODE:-10000}" -DVAVRA_EXPECT_NAME="\"$N\"" -I"$SDK/framework" -Isrc -c tests/host_test.cpp -o "$T/host_test.o"
 g++ $S -o "$T/vavratest" "$T/plugin.o" "$T/host_test.o" -Wl,--start-group $libs -Wl,--end-group -ldl -lm
 pf="$(mktemp -d)"; trap 'rm -rf "$pf"' EXIT
 mkdir -p "$pf/vavra"; cp -r "$ROMS" "$pf/vavra/roms"; cp plugin.json "$pf/"

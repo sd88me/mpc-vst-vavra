@@ -73,6 +73,7 @@ namespace mc68k
 		void spsr(uint8_t _value)	{ PeripheralBase::write8(PeriphAddress::Spsr, _value); }
 
 		void writeSciRX(uint16_t _data);
+		bool hasPendingSciRX();
 		void readSciTX(std::deque<uint16_t>& _dst);
 
 		Port& getPortQS() { return m_portQS; }
@@ -92,6 +93,9 @@ namespace mc68k
 		void set(ScsrBits _bit);
 		uint16_t readSciRX();
 
+		uint32_t qspiWordDelayCycles(uint8_t _queueIndex);
+
+		static PeriphAddress commandRamAddr(uint8_t _offset);
 		static PeriphAddress transmitRamAddr(uint8_t _offset);
 		static PeriphAddress receiveRamAddr(uint8_t _offset);
 
@@ -103,6 +107,7 @@ namespace mc68k
 		Port m_portQS;
 		Qspi m_qspi;
 		uint8_t m_nextQueue = 0xff;
+		uint8_t m_currentQueue = 0xff;
 		uint32_t m_spiDelay = 0;
 
 		std::mutex m_mutexSciTx;

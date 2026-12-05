@@ -5,5 +5,50 @@
     "firmware": "MPC OS 3.10.1",
     "date": "2026-11-15",
     "note": "Tested as the beta build (Vavra 2 Beta, own uid) from VST2 Plugins: loads, plays, MAIN and BANKS, RANDOM, the +FAV keyboard (open / cancel), the three skins. Not tried on the device: a 0.1.0 project (tested offline with a real 0.1.0 chunk), save/reload, the install.sh upgrade."
+  },
+  {
+    "version": "1.1.0",
+    "device": "MPC One Gen 2",
+    "firmware": "MPC OS 3.10.1.12",
+    "date": "2026-12-01",
+    "binarySha256": "005a4b426140e0fdf1176143d5c9fdb64cb10bd3fd70545dbca79767eb6f9734",
+    "note": "VST2 Plugins, Release ARM64, SDK 1.1, 32,768-frame DSP rings. The engine and DSP memory tests passed. Three on-device VST host runs passed at 44.1 and 48 kHz, including bounce cancellation and return to live playback. In the MPC application, all four physical Q-Links in the MAIN Filter 1 group changed their assigned controls. The Arranger created an eight-second stereo 24-bit WAV at 44.1 kHz from a four-bar project with two Vavra tracks. All four expected attacks were present and both instances reported zero late events, dropped events and missing frames. The clip started at tick zero and played on both channels after saving and reopening with both Vavra tracks muted. OpenMPC installation and Vavra 1.1.0 on other Gen 2 models remain unverified."
+  },
+  {
+    "version": "1.1.1",
+    "device": "MPC One Gen 2",
+    "date": "2026-12-02",
+    "binarySha256": "005a4b426140e0fdf1176143d5c9fdb64cb10bd3fd70545dbca79767eb6f9734",
+    "skinTuiSha256": "89c0484fe7c90289816b38b4997f2152810961ca96612abbb62d46f4c6d713fb",
+    "note": "Pre-release skin test via VST2 Plugins using the 1.1.0 ARM64 binary for both cold boots. The reference was the corrected three-theme skin with optimized backgrounds and full animation frames, before the dial and menu texture split. Vavra added 148,072 KiB to the tmpfs graphics cache with the reference and 124,036 KiB with the candidate. Host PSS was 399,686 KiB after both exercises. SHAPE and CUTOFF MOD capture regions matched the reference pixel for pixel in microQ. SHAPE was inspected in all three themes. Center and edge taps, preset dial drags in both directions, and all four physical MAIN Filter 1 Q-Links passed. The OpenMPC installation path was not part of this test."
+  },
+  {
+    "version": "1.1.1",
+    "device": "MPC One Gen 2",
+    "firmware": "MPC OS 3.10.1.12",
+    "date": "2026-12-02",
+    "binarySha256": "622b66f7a2e21fc3ff116f77983d673ce6991135055bdbbf9e3a9a77ffc709e2",
+    "skinTuiSha256": "89c0484fe7c90289816b38b4997f2152810961ca96612abbb62d46f4c6d713fb",
+    "note": "Pre-release ARM64 build with Gearmulator 2.2.28, 4,096-frame DSP rings, and 1.1.0 VST version metadata. In a project with two instances, both tracks produced live stereo output. Five Arranger bounces at 44.1 kHz had at most 48 frames (1.09 ms) of attack variation between takes and relative to the 32,768-frame reference. A separate installation check confirmed stereo playback of the rendered track after reboot and project reopen with both sources muted."
+  },
+  {
+    "version": "1.1.1",
+    "device": "MPC One Gen 2",
+    "firmware": "MPC OS 3.10.1.12",
+    "date": "2026-12-04",
+    "binarySha256": "cdd7e1a9d2bbea2092676d08ab591902aeffbeb553f898b93643b4c82c7ecc73",
+    "skinTuiSha256": "de561748ee91f8044d3c19a363093b98bdc0ff35f8bcb27b250fd856bc2e01e6",
+    "packageSha256": "d43122f90d2ded0e63e3cfb25de788851a5c6b12475493e1afd21b575b0a4997",
+    "note": "Final Release ARM64 ZIP via VST2 Plugins, standard 4,096-frame DSP rings, interval-based live refill. All installed package files matched the archive and the application mapped that ELF. The RAM, engine and accelerated bounce harnesses passed. A new project loaded Vavra and the Resonance knob and SHAPE menu responded in all three themes. An earlier project loaded two instances with stereo playback. Arranger Bounce to Audio Track created an eight-second stereo 24-bit WAV at 44.1 kHz with all four attacks and zero late events, dropped events and missing frames. The clip started at tick zero and played in stereo after reopening with both sources muted. The previous installation was restored by checksum. The OpenMPC archive was verified locally."
+  },
+  {
+    "version": "1.2.0",
+    "device": "MPC One Gen 2",
+    "firmware": "MPC OS 3.10.1.12",
+    "date": "2026-12-05",
+    "binarySha256": "ed4390d3c4acd446a2549703694eb86665698a9532cb3d9d98c8aa7939650576",
+    "skinTuiSha256": "097e8cd5aeb0f545dccdb4e1490151cff498fac65c96a1583a29965e3877b9e2",
+    "packageSha256": "310ca32986ab41811ac7ee2b57762fbfe419613f0058bf072e946ef7e87e43d1",
+    "note": "Release candidate microQ ZIP via VST2 Plugins. The MPC application mapped the exact ELF. Physical pads C0 and C#0 recalled the two prepared favourites in range 1–16 and played notes again with Pad Favourites set to OFF. MAIN displayed its labels after a full reboot. The isolated RAM, engine, accelerated bounce and two-instance endurance harnesses passed. All 3,617 original installation files matched their recorded checksums after restoration."
   }
 ]

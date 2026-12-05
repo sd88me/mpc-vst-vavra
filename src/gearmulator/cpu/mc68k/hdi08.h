@@ -87,7 +87,10 @@ namespace mc68k
 		void isr(uint8_t _isr) { write8(PeriphAddress::HdiISR, _isr); }
 		void icr(uint8_t _icr) { write8(PeriphAddress::HdiICR, _icr); }
 
-		bool canReceiveData();
+		bool canReceiveData()
+		{
+			return (PeripheralBase::read8(PeriphAddress::HdiISR) & Rxdf) == 0;
+		}
 
 		void setRxEmptyCallback(const CallbackRxEmpty& _rxEmptyCallback)
 		{

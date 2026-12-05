@@ -12,7 +12,9 @@ Vavra for MPC stands on the work of others. Each licence applies to its own part
   recoloured per skin on MAIN), and gearmulator's microQ parameter table (`skin/parameterDescriptions_mq.json`). The rest of the screen is drawn by
   `tools/vavra_art.py`.
 - **Titillium Web** (Accademia di Belle Arti di Urbino, **SIL OFL 1.1**, `tools/fonts/`) for the screen's text.
-- **Akai's MPC Plugin SDK** (**MIT**): the plugin framework. **[mpc-vst-plugins](https://github.com/sd88me/mpc-vst-plugins)**: `fast_cores.h`, the engine
+- **[Akai's MPC Plugin SDK 1.1](https://github.com/inmusic-software/mpc-plugin-builder-sdk/tree/c2a720c87dd68cec2d95fe0382099f9b279c3707)**
+  ([MIT](vendor/mpc-plugin-builder-sdk/LICENSE)): the vendored framework, host simulator and validation tools.
+  **[mpc-vst-plugins](https://github.com/sd88me/mpc-vst-plugins)**: `fast_cores.h`, the engine
   interface (`wrapper/engine.h`) and the release tools.
 
 Vavra for MPC is an independent project, not affiliated with or endorsed by Waldorf. "microQ" is the name of the instrument it emulates.

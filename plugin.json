@@ -1,8 +1,9 @@
 {
   "name": "Vavra",
   "manufacturer": "sd88me",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "kind": "instrument",
+  "format": "vst2",
   "uid": "VavQ",
   "numInputs": 0,
   "numOutputs": 2,

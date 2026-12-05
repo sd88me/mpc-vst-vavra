@@ -48,7 +48,7 @@ There are two plugin formats. Use one of them, not both: they are the same plugi
 | Plugin format | Zip | How it is installed | Plugin folder |
 |---|---|---|---|
 | **SDK format** (MPC OS 3.10.1 or later) | `Vavra-<version>-mpc-sdk.zip` | By hand: unzip it, copy the folder `sd88me - VST - Vavra` into `VST2 Plugins` at the root of a drive the MPC can see, turn on **Preferences > Enhancements (Beta) > Enable Enhancements** and **External Plugin Support**, and restart the MPC | `VST2 Plugins/sd88me - VST - Vavra/` on that drive |
-| **Older format** (plugins listed in `MPC.settings`) | `Vavra-<version>-mpc-aarch64.zip` | With the **OpenMPC Plugin Manager**, or by hand over SSH with the zip's `install.sh` (needs root access; on a Live III add `-t /nvme/Synths`; the zip's `INSTALL.md` has the details) | `sd88me - VST - Vavra/` in the Synths folder it was installed to |
+| **OpenMPC package** | `Vavra-<version>-mpc-aarch64.zip` | With the **OpenMPC Plugin Manager**, or over SSH with the zip's `install.sh` and root access. Let the installer select the folder on MPC OS 3.10.1 or later. See the zip's `INSTALL.md` for explicit target options. | `sd88me - VST - Vavra/` under the folder selected by the installer, usually `VST2 Plugins` on current firmware |
 
 The zips are on [Releases](https://github.com/sd88me/mpc-vst-vavra/releases).
 
@@ -59,12 +59,12 @@ Your ROM goes in the plugin folder's `vavra/roms/` (the zip already has the fold
 | Plugin format | How to add your ROM |
 |---|---|
 | SDK format | By hand: over USB, or with the MPC's file browser. |
-| Older format, with the OpenMPC Plugin Manager | Use its **Your ROMs and files** step: it checks each file and copies it into the right folder. Or copy them by hand. |
-| Older format, with `install.sh` | By hand: with `scp`, over USB, or with the MPC's file browser. |
+| OpenMPC Plugin Manager | Use its **Your ROMs and files** step: it checks each file and copies it into the right folder. Or copy them by hand. |
+| OpenMPC package, with `install.sh` | By hand: with `scp`, over USB, or with the MPC's file browser. |
 
 ### Upgrading
 - **SDK format:** copy the new folder over the old one (merge it, don't delete the old folder first) so your ROM and your sound sets and favourites stay.
-- **Older format:** the OpenMPC Plugin Manager and `install.sh` upgrade in place and keep your ROM and your sound sets and favourites.
+- **OpenMPC package:** the OpenMPC Plugin Manager and `install.sh` upgrade in place and keep your ROM and your sound sets and favourites.
 
 The firmware boots in about 2 seconds. **The first time**, Vavra then reads the names and data of the 300 ROM sounds in the background, which
 takes about a minute (the status line shows "reading sound names"); they are kept in `vavra/sounds.dat`, so later loads have them at once.
@@ -127,15 +127,75 @@ Then remove Vavra from its tracks and add it again (or reopen the project), so i
 ![FX page](docs/screenshots/fx.png)
 
 ## Building from source
-Needs Docker (the aarch64 cross compiler image is built on first use), Python 3 with Pillow, a checkout of Akai's MPC Plugin SDK (`MPC_SDK`, default
-`~/mpc-plugin-builder-sdk`) and of [mpc-vst-plugins](https://github.com/sd88me/mpc-vst-plugins) (`MPC_VST`, for `wrapper/engine.h` and the release tools):
+The ARM64 build uses the bundled [MPC Plugin SDK 1.1](vendor/mpc-plugin-builder-sdk/VERSION). It needs Docker, Python 3 with Pillow and a checkout
+of [mpc-vst-plugins](https://github.com/sd88me/mpc-vst-plugins) for `wrapper/engine.h` and the OpenMPC release tools. Set `MPC_VST` to that checkout
+(default `~/mpc-vst-plugins`). Set `MPC_SDK` to try another SDK checkout or `MPC_TOOLCHAIN` to an absolute path to a local AArch64 Linux CMake
+toolchain to build with CMake and Ninja directly.
 ```
-./build-sdk.sh                  # the plugin folder build/sdk/"sd88me - VST - Vavra" (no ROM)
-./build-sdk.sh test             # the offline host test (ASan/UBSan, needs your ROM in ./data/roms) and host_sim
-./build-sdk.sh beta             # "Vavra 2 Beta" (its own uid), to install next to the release while testing
-tools/package_catalog.sh        # dist/Vavra-<ver>-mpc-aarch64.zip and -mpc-sdk.zip, SHA256SUMS
+./build.sh                     # build/sdk/"sd88me - VST - Vavra"
+./build.sh test                # Linux host tests (ASan/UBSan and host_sim); set VAVRA_ROMS or use ./data/roms
+./build.sh beta                # "Vavra 2 Beta" (VavB), for side-by-side testing
+./release.sh                   # both installation formats in dist/ and their SHA256SUMS
+SKIP_BUILD=1 ./release.sh      # package an existing validated SDK build
 python3 tools/make_tui.py --preview   # the skins, and drawings of every page in docs/skin-preview/
 ```
+
+The standard package keeps all three themes. To package a single theme with the same instrument ID, use the same
+`VAVRA_THEMES` value for the build and packaging commands. The package replaces the standard Vavra installation.
+
+```sh
+VAVRA_THEMES=microq ./build.sh all
+VAVRA_THEMES=microq tools/package_310.sh 1.2.0
+# dist/Vavra-1.2.0-VST2-Plugins-microq.zip
+```
+
+`alt` and `phoenix` are also available as single themes. In these packages the SKIN key is hidden. The standard skin uses 101
+knob frames and 64 data-dial frames. Set `VAVRA_SKIN_OUT` to use a separate output directory for skin comparisons.
+
+To keep all three themes with lighter animations, build and package with `VAVRA_SKIN_ANIMATION=reduced`.
+The reduced skin keeps 51 knob frames and 22 data-dial frames, with the same control values and Q-Link assignments.
+It uses a separate build directory and ZIP name. Both skin variants use the standard instrument ID, so install one at a time.
+
+```sh
+VAVRA_SKIN_ANIMATION=reduced ./build.sh all
+VAVRA_SKIN_ANIMATION=reduced tools/package_310.sh 1.2.0
+# dist/Vavra-1.2.0-VST2-Plugins-reduced-animation.zip
+```
+
+```sh
+python3 tests/skin_graphics_test.py "/path/to/original/Plugin Skins" "/path/to/optimized/Plugin Skins"
+```
+
+The check compares backgrounds, menu frames, button states, retained animation frames and Q-Links. It also checks asset
+deduplication and reports decoded image size. Pass `--theme microq` for the one-theme package.
+To compare a full and reduced skin generated from the same source, pass `--animation-only --knob-frames 51 --dial-frames 22`.
+
+The skin splits a knob into a static body and a cropped 101-frame animation when the split
+saves decoded pixels. Set `VAVRA_COMPACT_KNOBS=0` to generate the full-frame knob layout for comparisons.
+Use `VAVRA_THEMES=microq` to generate the single-theme skin.
+
+### Engine performance comparisons
+
+Set `VAVRA_DEMAND_REFILL=1` when launching a test host to compare demand-driven live refill with
+the default polling cadence in the same module. `VAVRA_RINGLOG=1` reports live
+queue depth and underruns. The default is 4,096-frame DSP rings with standard frame storage.
+For memory comparisons, `VAVRA_COMPACT_DSP_FRAMES=ON` keeps the first two audio slots together
+and reserves separate storage for wider frames. `VAVRA_DSP_RING_FRAMES=2048` tests a smaller
+ring. `VAVRA_DSP_SLOT_LOG=1` reports the observed RX and TX slot counts at shutdown.
+See the [application reopen retest](docs/tests/2026-12-03-compact4096-hdi.md#reopen-retest-on-december-4)
+for the reason compact storage is opt-in.
+
+Build the `vavra_perf_test` CMake target on Linux and point `MPC_PLUGIN_FOLDER` at a test plugin
+folder containing the manifest and your ROM. For example, `vavra_perf_test /path/to/vavra.so held 2 12 44100 128`
+measures process and worker CPU, context switches, callback timing, onset and underruns. Use
+`paused`, `idle` or `patches` for the other workloads. To sample the JIT and microcontroller,
+run a separate capture with `DSP56K_PERF_JIT=1` and Linux `perf record`. Disable profiling and
+diagnostic logging for comparable timing runs.
+
+Both installation formats package the same SDK binary with release UID `VavQ`. The project chunk loader still accepts chunks
+from version 0.1.0, and the original parameter indices are defined in `params.lock`. The old wrapper can be built with
+`./build.sh legacy` and tested with `./build.sh legacy-test`.
+
 `src/dsp/vavra_engine.cpp` drives gearmulator's microQ on a thread of MPC's own process. `src/VavraPlugin.cpp` is the plugin: the parameter table
 (`tools/gen_sdk_params.py` from `params.lock`, whose order is frozen and only ever appended to), the saved state, favourites, the naming keyboard
 and the skin switch. `tools/make_tui.py` and `tools/vavra_art.py` draw every page in all three skins into one `TUI.json`.

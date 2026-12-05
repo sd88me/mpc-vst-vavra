@@ -4,9 +4,9 @@
 #include <cstdint>
 #include <functional>
 
-#include "dsp56kBase/ringbuffer.h"
 #include "dsp56kEmu/types.h"
 
+#include "synthLib/midiInputQueue.h"
 #include "synthLib/midiTypes.h"
 
 namespace hwLib
@@ -44,7 +44,12 @@ namespace wLib
 		// Used during shutdown so the UC thread can check m_destroy.
 		void requestUcTermination();
 
+		// The UC thread ended: nothing gives the DSP frames any more, it runs free from here on
+		void ucThreadTerminated();
+
 		void sendMidi(const synthLib::SMidiEvent& _ev);
+		bool hasPendingMidiInput();
+		void setOfflineTiming(bool _offline);
 		void receiveMidi(std::vector<uint8_t>& _data);
 
 		uint32_t getEsaiFrameIndex() const { return m_esaiFrameIndex; }
@@ -52,6 +57,11 @@ namespace wLib
 	protected:
 		void onEsaiCallback(dsp56k::Audio& _audio);
 		void syncUcToDSP();
+		void grantFrame(uint32_t _frame);
+		void setUcWaitsForDsp(bool _wait);
+		void wakeDspIfWaiting();
+		bool dspHeldByGrant() const;	// under m_haltDSPmutex
+		bool dspMayRun() const;			// under m_haltDSPmutex
 		void processMidiInput();
 
 		// Derived-class processAudio must bracket its body with these.
@@ -63,12 +73,12 @@ namespace wLib
 
 		// timing
 		const double m_samplerateInv;
-		uint32_t m_esaiFrameIndex = 0;
+		std::atomic<uint32_t> m_esaiFrameIndex{0};
 		uint32_t m_lastEsaiFrameIndex = 0;
 		int64_t m_remainingUcCycles = 0;
 		double m_remainingUcCyclesD = 0;
 
-		dsp56k::RingBuffer<synthLib::SMidiEvent, 16384, true> m_midiIn;
+		synthLib::MidiInputQueue m_midiIn;
 		uint32_t m_midiOffsetCounter = 0;
 
 		std::vector<dsp56k::TWord> m_dummyInput;
@@ -85,6 +95,19 @@ namespace wLib
 		dsp56k::ConditionVariable m_haltDSPcv;
 		std::mutex m_haltDSPmutex;
 
+		// The DSP waits in onEsaiCallback while it is more than g_syncHaltDspEsaiThreshold frames ahead of the frame the UC
+		// has been given cycles for. Without that, a UC thread that the host does not schedule for a while fell
+		// arbitrarily far behind the audio: MIDI clock reached it bunched up and its tempo ticks reached the DSPs late, so
+		// clocked LFOs ran at the wrong rate
+		std::atomic<uint32_t> m_ucGrantedFrame{0};
+		std::atomic<bool> m_ucGranting{false};		// from the first grant until the UC stops
+		std::atomic<bool> m_ucWaitsForDsp{false};	// the UC waits in ucYieldLoop
+		std::atomic<bool> m_dspWaitsForUc{false};	// the DSP waits in onEsaiCallback, see wakeDspIfWaiting
+
+		std::atomic<bool> m_offlineTiming{false};
+		// Limit how far the DSP runs while the UC is waiting on it during a bounce.
+		std::atomic<uint32_t> m_ucWaitFrame{0};
+
 		// Paired with m_processAudioCv/Mutex.  The audio callback flips this
 		// to true for the duration of a buffer; ucYieldLoop uses it to decide
 		// between spinning (audio active → low latency) and sleeping on the
@@ -94,6 +117,6 @@ namespace wLib
 		dsp56k::ConditionVariable m_processAudioCv;
 
 		bool m_bootCompleted = false;
-		bool m_terminateUcThread = false;
+		std::atomic<bool> m_terminateUcThread{false};
 	};
 }
