@@ -396,7 +396,7 @@ def pick_field(im, cx, cy, w, h=34):
 
 
 def list_key(w, h, text, lit, size=16):
-    """a row of a drawn pick-list: cream, lit = the current choice (blue, white text)"""
+    """Draw a complete menu button for the requested selection state."""
     im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     d = ImageDraw.Draw(im)
     if lit:
@@ -422,13 +422,11 @@ def key_cap(w, h, text, lit, size=26):
     return im
 
 
-def list_panel(w, h, title="SELECT"):
+def list_panel_frame(w, h):
     im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     d = ImageDraw.Draw(im)
     d.rounded_rectangle((0, 0, w - 1, h - 1), 10, fill=SEL + (255,))
     d.rounded_rectangle((3, 3, w - 4, h - 4), 8, fill=BLUE + (255,))
-    t = text_img(title, 20, ON_BLUE, slant=0.2)
-    im.alpha_composite(t, (16, 23 - t.height // 2))
     return im
 
 

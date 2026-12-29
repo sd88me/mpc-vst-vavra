@@ -1,5 +1,5 @@
 // Vavra for MPC: the native front end (framework/mpc_plugin.h) around the Vavra engine (src/dsp/vavra_engine.cpp: gearmulator's
-// Waldorf microQ emulation on its own emulator thread, rendering 44.1 kHz int16 stereo into a ring). Copied from Xenia's front end
+// Waldorf microQ emulation on its own emulator thread, rendering 44.1 kHz float stereo into a ring). Copied from Xenia's front end
 // (the same engine design), minus its PLAY knobs, RANDOM and skin switch, plus the host's transport and the engine's own favourites.
 //
 // Signal flow: host MIDI (sample accurate) -> engine midi -> engine render (drains the ring) -> float outputs, through a linear
@@ -31,10 +31,25 @@
 // kept and returned from a save until the engine is ready.
 
 #include "mpc_plugin.h"
+#include "pad_favourites.h"
+#include "MpcBounce.h"
+#include "vavra_audio.h"
 
 extern "C" {
 #include "engine.h"
-extern "C" void vavra_render_float(void* inst, float* out, int frames);   // src/dsp/vavra_engine.cpp: the ring as float stereo
+
+#ifdef VAVRA_ZIG_DSO_FINALIZE
+extern "C" {
+extern void* __dso_handle;
+void __cxa_finalize(void*) noexcept;
+}
+
+// Zig's Linux shared-library link can omit the CRT finalizer. Run the callbacks
+// for this library during dlclose, while their code is still mapped.
+__attribute__((destructor)) static void finalizeDso() {
+    __cxa_finalize(&__dso_handle);
+}
+#endif
 }
 #include "params_gen.h"
 
@@ -46,10 +61,19 @@ extern "C" void vavra_render_float(void* inst, float* out, int frames);   // src
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <linux/futex.h>
 #include <mutex>
+#include <pthread.h>
 #include <string>
+#include <sys/syscall.h>
 #include <thread>
+#include <unistd.h>
 #include <vector>
+
+#ifdef VAVRA_BETA
+#define VAVRA_NAME "Vavra 2 Beta"
+#define VAVRA_UID 'V', 'a', 'v', 'B'
+#endif
 
 #ifndef VAVRA_NAME
 #define VAVRA_NAME "Vavra"
@@ -144,6 +168,7 @@ public:
     ~VavraPlugin() override
     {
         quit_.store(true);
+        wakeWorker();
         if (worker_.joinable()) worker_.join();
         if (inst_) eng_->destroy(inst_);
         delete[] held_;
@@ -156,20 +181,44 @@ public:
     void prepare(double sampleRate, int) override
     {
         step_ = sampleRate > 1000 ? (double)kEngineRate / sampleRate : 1.0;
-        frac_ = 0;
-        have_ = 0;
+        resetResampler();
     }
 
     void reset() override
     {
         store(kUiParam, 0.0f);
         notifyUi_.store(true);
+        wakeWorker();
     }
 
     // ---- audio ----------------------------------------------------------------------------------------------------------------
     void process(mpc::ProcessContext& ctx) override
     {
-        if (!inst_) return;
+        if (!inst_ || ctx.numFrames <= 0) return;
+        constexpr VstIntPtr offlineProcessLevel = 4;
+        const auto level = host_ ? host_(effect_, audioMasterGetCurrentProcessLevel, 0, 0, nullptr, 0.f) : 0;
+        const bool observing = level == 0 && bounce_.observing();
+        const auto ns = observing ? std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count() : 0;
+        const bool offline = level == offlineProcessLevel || (observing &&
+            bounce_.accelerated(ns, static_cast<int64_t>(1.e9 * ctx.numFrames * step_ / kEngineRate)));
+        if (traceBounce_ && (traceBlocks_ < 12 || offline != offline_)) {
+            std::fprintf(stderr, "Vavra: bounce block %u level %lld frames %d playing %d PPQ %.6f time %lld offline %d\n",
+                traceBlocks_, static_cast<long long>(level), ctx.numFrames, ctx.transport.playing,
+                ctx.transport.ppqPos, static_cast<long long>(ns), offline);
+            ++traceBlocks_;
+        }
+        if (offline) {
+            if (!offline_) {
+                offline_ = true;
+                resetResampler();
+                bounceReady_ = vavra_begin_bounce(inst_);
+            }
+            processBounce(ctx);
+            if (traceBounce_) traceSignal(ctx);
+            return;
+        }
+        endBounce();
         {   // ppq < 0 tells the engine the host gave no position (the 1.x wrapper's HAS_SONG_POS call)
             const mpc::Transport& t = ctx.transport;
             const bool ok = t.ppqValid && t.tempoValid && t.bpm > 0;
@@ -183,7 +232,9 @@ public:
             while (mi < ctx.numMidiEvents && ctx.midi[mi].sampleOffset <= frame)
             {
                 const mpc::MidiEvent& e = ctx.midi[mi++];
-                eng_->midi(inst_, e.data, e.size);
+                const auto pad = padFavourites_.midi(e.data, e.size, !ctx.transport.playing && !loading_.load());
+                if (pad == PadFavourites::MidiResult::Pass) eng_->midi(inst_, e.data, e.size);
+                if (pad == PadFavourites::MidiResult::Recall) wakeWorker();
             }
             int end = ctx.numFrames;
             if (mi < ctx.numMidiEvents) end = std::min(std::max(ctx.midi[mi].sampleOffset, frame + 1), ctx.numFrames);
@@ -194,6 +245,7 @@ public:
                 frame += n;
             }
         }
+        if (traceBounce_) traceSignal(ctx);
     }
 
     // ---- parameters -----------------------------------------------------------------------------------------------------------
@@ -201,6 +253,12 @@ public:
     {
         if (index < 0 || index >= kNumParams || !inst_) return;
         if (t_pushing == index) return;          // the host echoing what the worker just told it
+        if (index == kPadFavBank)
+        {
+            if (!loading_.load() && std::isfinite(plain))
+                padFavourites_.setBank(static_cast<int>(std::lround(std::clamp(plain, 0.0f, 4.0f))));
+            return;
+        }
         if (index == kSkin)                      // global, not part of a project: a project load leaves it alone (the worker re-asserts it)
         {
             const int v = std::max(0, std::min(kSkinCount - 1, (int)std::lround(plain)));
@@ -277,7 +335,13 @@ public:
 
     bool formatValue(int index, float plain, std::string& out) override
     {
-        (void)plain;
+        if (index == kPadFavBank)
+        {
+            static const char* const banks[] = {"Off", "1-16", "17-32", "33-48", "49-64"};
+            const float value = std::isfinite(plain) ? std::clamp(plain, 0.0f, 4.0f) : 0.0f;
+            out = banks[static_cast<int>(std::lround(value))];
+            return true;
+        }
         if (index < 0 || index >= kNumParams) return false;
         const PSpec& s = g_pspecs[index];
         char buf[128];
@@ -298,6 +362,9 @@ public:
     void loadExtraState(const uint8_t* data, size_t size) override
     {
         if (!data || !size) return;
+        std::lock_guard<std::mutex> padLock(padRecallMu_);
+        padFavourites_.setBank(0);
+        store(kPadFavBank, 0.0f);
         ignoreProgUntil_.store(nowMs() + 2000);   // the host re-picks the saved program after a project load: the project's sound wins
         kbOpen_.store(false);
         kbDirty_.store(true);                     // a project saved with the keyboard open restored kb_open = 1: push it closed
@@ -310,6 +377,9 @@ public:
         if (!data || !size) return false;
         const std::string s(data, strnlen(data, size));
         if (!isState(s)) return false;
+        std::lock_guard<std::mutex> padLock(padRecallMu_);
+        padFavourites_.setBank(0);
+        store(kPadFavBank, 0.0f);
         ignoreProgUntil_.store(nowMs() + 2000);
         kbOpen_.store(false);
         kbDirty_.store(true);
@@ -318,15 +388,96 @@ public:
     }
 
     std::atomic<bool> loading_{false};   // set around an MPC chunk load (wrapped effSetChunk)
-    void requestResync() { resync_.store(true); }
+    void requestResync() { resync_.store(true); wakeWorker(); }
+    void wakeWorker()
+    {
+        if (workerWake_.exchange(1, std::memory_order_acq_rel) == -1)
+            syscall(SYS_futex, &workerWake_, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+    }
+    void startProcessing() { bounce_.start(); traceBlocks_ = traceNotes_ = traceOnsets_ = 0; traceLifecycle("start", 0); }
+    void stopProcessing() { traceLifecycle("stop", 0); bounce_.stop(); endBounce(true); }
+    void hostBlockSize(VstIntPtr size) { bounce_.resize(); traceLifecycle("block size", size); }
 
 private:
+    void traceLifecycle(const char* event, VstIntPtr value) const
+    {
+        if (traceBounce_) std::fprintf(stderr, "Vavra: bounce lifecycle %s %lld\n", event, static_cast<long long>(value));
+    }
+
+    void traceSignal(const mpc::ProcessContext& ctx)
+    {
+        constexpr int quietPeriod = 512;
+        const auto& t = ctx.transport;
+        if (!t.playing || !t.ppqValid) { traceQuiet_ = quietPeriod; return; }
+        const auto log = [&](const char* what, int offset) {
+            std::fprintf(stderr, "Vavra: %s %p %s PPQ %.9f offset %d sample %.0f rate %.0f\n",
+                what, static_cast<void*>(this), offline_ ? "bounce" : "live",
+                t.ppqPos, offset, t.samplePos, ctx.sampleRate);
+        };
+        for (int i = 0; i < ctx.numMidiEvents && traceNotes_ < 32; ++i) {
+            const auto& event = ctx.midi[i];
+            if (event.size == 3 && (event.data[0] & 0xf0) == 0x90 && event.data[2]) {
+                log("note", event.sampleOffset);
+                ++traceNotes_;
+            }
+        }
+        for (int i = 0; i < ctx.numFrames && traceOnsets_ < 32; ++i) {
+            const float l = ctx.outputs[0][i], r = ctx.outputs[1] ? ctx.outputs[1][i] : 0.0f;
+            if (std::max(std::abs(l), std::abs(r)) < 0.001f) {
+                if (traceQuiet_ < quietPeriod) ++traceQuiet_;
+            } else {
+                if (traceQuiet_ == quietPeriod) { log("onset", i); ++traceOnsets_; }
+                traceQuiet_ = 0;
+            }
+        }
+    }
+
+    void resetResampler() { frac_ = 0; have_ = srcPos_ = srcLen_ = 0; }
+
+    void endBounce(bool prepareLive = false)
+    {
+        if (!offline_) return;
+        vavra_end_bounce(inst_, prepareLive);
+        offline_ = bounceReady_ = false;
+        resetResampler();
+    }
+
+    void processBounce(mpc::ProcessContext& ctx)
+    {
+        if (bounceReady_) {
+            const auto& t = ctx.transport;
+            const bool valid = t.ppqValid && t.tempoValid;
+            const double offset = frac_ - (srcLen_ - srcPos_) - have_;
+            vavra_bounce_block(inst_, offset, ctx.numFrames * step_,
+                valid ? t.ppqPos : -1.0, valid ? t.bpm : 0.0, t.playing);
+            for (int i = 0; i < ctx.numMidiEvents; ++i) {
+                const auto& e = ctx.midi[i];
+                vavra_bounce_midi(inst_, e.data, e.size,
+                    std::clamp(e.sampleOffset, 0, ctx.numFrames - 1) * step_);
+            }
+        }
+        float* L = ctx.outputs[0];
+        float* R = ctx.numOutputs > 1 ? ctx.outputs[1] : nullptr;
+        for (int frame = 0; frame < ctx.numFrames;) {
+            const int n = std::min(ctx.numFrames - frame, kChunk);
+            renderOut(L + frame, R ? R + frame : nullptr, n);
+            frame += n;
+        }
+    }
+
+    void readAudio(int frames)
+    {
+        if (!offline_) vavra_render_float(inst_, pcm_, frames);
+        else if (!bounceReady_) std::fill_n(pcm_, frames * 2, 0.0f);
+        else bounceReady_ = vavra_render_bounce(inst_, pcm_, frames);
+    }
+
     // 44.1 kHz engine -> host rate. At 44.1 kHz the engine renders straight into the output.
     void renderOut(float* L, float* R, int n)
     {
         if (std::fabs(step_ - 1.0) < 1e-9)
         {
-            vavra_render_float(inst_, pcm_, n);
+            readAudio(n);
             for (int i = 0; i < n; ++i)
             {
                 L[i] = pcm_[2 * i];
@@ -339,7 +490,7 @@ private:
             while (have_ < 2 || frac_ >= 1.0)   // keep two source frames: [0] at frac_ = 0, [1] at 1
             {
                 if (have_ >= 2) { src_[0] = src_[2]; src_[1] = src_[3]; --have_; frac_ -= 1.0; }
-                if (srcPos_ >= srcLen_) { vavra_render_float(inst_, pcm_, kChunk); srcPos_ = 0; srcLen_ = kChunk; }
+                if (srcPos_ >= srcLen_) { readAudio(kChunk); srcPos_ = 0; srcLen_ = kChunk; }
                 src_[have_ * 2] = pcm_[srcPos_ * 2];
                 src_[have_ * 2 + 1] = pcm_[srcPos_ * 2 + 1];
                 ++srcPos_;
@@ -394,7 +545,7 @@ private:
         if (!inst_ || !isState(s)) return;
         engineSet("state", s.c_str());
         if (!engineReady()) { std::lock_guard<std::mutex> g(stateMu_); pendingState_ = s; }
-        resync_.store(true);
+        requestResync();
     }
 
     void sendValue(int index, float v)
@@ -423,19 +574,15 @@ private:
     {
         char buf[64], key[24];
         bool changed = false;
-        const int n = engineGet("fav_count", buf, sizeof buf) ? std::atoi(buf) : 0;
+        const long generation = engineGet("fav_gen", buf, sizeof buf) ? std::strtol(buf, nullptr, 10) : 0;
         for (int i = 0; i < kFavSlots; ++i)
         {
-            std::string nm = "--";
-            if (i < n)
-            {
-                std::snprintf(key, sizeof key, "fav_name:%d", i);
-                if (engineGet(key, buf, sizeof buf) && buf[0]) nm = buf;
-            }
+            std::snprintf(key, sizeof key, "fav_name:%d", i);
+            const std::string nm = engineGet(key, buf, sizeof buf) && buf[0] ? buf : "--";
             const std::string full = std::to_string(i + 1) + " " + nm;
             if (programs_[(size_t)i].name != full) { programs_[(size_t)i].name = full; changed = true; }
         }
-        favCount_ = n;
+        favGen_ = generation;
         return changed;
     }
 
@@ -451,10 +598,28 @@ private:
 
     void workerMain()
     {
+        pthread_setname_np(pthread_self(), "Vavra UI");
+        constexpr int activeMs = 350; // Include the 300 ms parameter settle window.
+        auto activeUntil = nowMs() + activeMs;
+        auto lastTick = std::chrono::steady_clock::now();
         while (!quit_.load())
         {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            const int delayMs = nowMs() < activeUntil ? 10 : 50;
+            int idle = 0;
+            if (workerWake_.compare_exchange_strong(idle, -1, std::memory_order_acq_rel))
+            {
+                const timespec timeout{0, delayMs * 1000000L};
+                syscall(SYS_futex, &workerWake_, FUTEX_WAIT_PRIVATE, -1, &timeout, nullptr, 0);
+            }
+            if (workerWake_.exchange(0, std::memory_order_acq_rel) == 1)
+            {
+                if (quit_.load()) break;
+                std::this_thread::sleep_until(lastTick + std::chrono::milliseconds(10));
+                activeUntil = nowMs() + activeMs;
+            }
+            if (quit_.load()) break;
             tickOnce(false);
+            lastTick = std::chrono::steady_clock::now();
         }
     }
 
@@ -462,8 +627,17 @@ private:
     void tickOnce(bool force)
     {
         if (!inst_) return;
+        if (padFavourites_.pending())
+        {
+            std::lock_guard<std::mutex> padLock(padRecallMu_);
+            if (const int slot = padFavourites_.take(); slot >= 0 && !loading_.load() && engineReady())
+            {
+                char value[8];
+                std::snprintf(value, sizeof value, "%d", slot);
+                engineSet("pad_favourite", value);
+            }
+        }
         const long long now = nowMs();
-        ++tick_;
         const long long p0 = pend0At_.load();
         if (p0 && (force || now - p0 >= 40))
         {
@@ -498,8 +672,8 @@ private:
         }
         {
             char b[16];
-            const int n = engineGet("fav_count", b, sizeof b) ? std::atoi(b) : 0;
-            if (n != favCount_ && nameFavs()) wantDisplay_ = true;   // new names in the PRESET menu
+            const long generation = engineGet("fav_gen", b, sizeof b) ? std::strtol(b, nullptr, 10) : 0;
+            if (generation != favGen_ && nameFavs()) wantDisplay_ = true;   // new names in the PRESET menu
         }
         if (kbDirty_.exchange(false))   // the keyboard opened or closed, or the typed name changed
         {
@@ -510,8 +684,16 @@ private:
         }
         {
             std::lock_guard<std::mutex> g(skinMu_);
-            if (skinDirty_.exchange(false)) writeSkin(skin_.load());
-            else if (tick_ % 100 == 0) skin_.store(readSkin());                // another instance switched it (about once a second)
+            if (skinDirty_.exchange(false))
+            {
+                writeSkin(skin_.load());
+                nextSkinRead_ = now + 1000;
+            }
+            else if (now >= nextSkinRead_)
+            {
+                skin_.store(readSkin()); // Another instance may have changed the global skin.
+                nextSkinRead_ = now + 1000;
+            }
         }
         if (std::lround(get(kSkin)) != skin_.load()) pushValue(kSkin, (float)skin_.load());
         if (notifyUi_.exchange(false)) { t_pushing = kUiParam; notifyHostParameterChanged(kUiParam); t_pushing = -1; }
@@ -560,7 +742,9 @@ private:
 
         // text readouts: every 100 ms; a changed text bumps the counter (the host re-reads text when the value moves)
         bool textChanged = false;
-        if (force || full || tick_ % 10 == 0)
+        if (force || full || now >= nextTextRead_)
+        {
+            nextTextRead_ = now + 100;
             for (int i = 0; i < kNumParams; ++i)
             {
                 const PSpec& s = g_pspecs[i];
@@ -573,6 +757,7 @@ private:
                 counter_ = (counter_ + 1) % 1024;
                 pushValue(i, (float)counter_);
             }
+        }
         // Many values at once or new text: one display update, at most every 100 ms. Never periodically: it re-lists programs and
         // closes the PRESET menu.
         if (textChanged || changed > 8) wantDisplay_ = true;
@@ -696,6 +881,7 @@ private:
     std::string dataDir_;
     std::thread worker_;
     std::atomic<bool> quit_{false};
+    std::atomic<int> workerWake_{0};
     std::atomic<bool> resync_{true}, notifyUi_{false};
     std::atomic<long long> pend0At_{0};
     std::atomic<float> pend0Value_{0.0f};
@@ -709,8 +895,10 @@ private:
     std::mutex stateMu_;
     std::string pendingState_;                 // a project's state given before the engine booted
     std::atomic<long long> ignoreProgUntil_{0};
+    PadFavourites padFavourites_;
+    std::mutex padRecallMu_; // Serialize pad recall with project restoration.
     int lastProgram_ = 0;   // worker thread
-    int favCount_ = -1;     // worker thread (and the constructor): the engine's favourite count the program names were made from
+    long favGen_ = -1;     // worker thread (and the constructor): the revision used to name the programs
     std::mutex kbMu_;
     std::string kbName_;                       // the name being typed on the keyboard
     bool kbShift_ = false;
@@ -720,6 +908,12 @@ private:
     std::atomic<int> skin_{0};
     std::atomic<bool> skinDirty_{false};
     std::mutex skinMu_;
+    MpcBounce bounce_;
+    bool offline_ = false, bounceReady_ = false;
+    const bool traceBounce_ = std::getenv("VAVRA_BOUNCE_TRACE") != nullptr;
+    unsigned traceBlocks_ = 0;
+    unsigned traceNotes_ = 0, traceOnsets_ = 0;
+    int traceQuiet_ = 512;
     // audio thread: resampler
     double step_ = 1.0, frac_ = 0;
     int have_ = 0, srcPos_ = 0, srcLen_ = 0;
@@ -727,7 +921,7 @@ private:
     float pcm_[kChunk * 2] = {0};   // float from the engine: a loud sound passes full scale instead of clipping
     uint32_t lastRev_ = 0;
     int counter_ = 0;
-    long tick_ = 0;
+    long long nextSkinRead_ = 0, nextTextRead_ = 0;
     bool wantDisplay_ = false;
     long long lastDisplay_ = 0;
 };
@@ -735,24 +929,38 @@ private:
 // The same entry as MPC_PLUGIN_ENTRY, plus a wrapped effSetChunk: an "MPCP" chunk loads with engine writes held back (the engine
 // state in its extra part is the truth); a 1.x chunk (the engine's state JSON) goes to the engine as before.
 namespace {
-VstIntPtr (*g_origDispatcher)(AEffect*, VstInt32, VstInt32, VstIntPtr, void*, float) = nullptr;
+void vavraSetParameter(AEffect* e, VstInt32 index, float value)
+{
+    mpc::detail::setParameter(e, index, value);
+    auto* p = static_cast<VavraPlugin*>(e->object);
+    if (p && index >= 0 && index < kNumParams && t_pushing != index && !p->loading_.load() &&
+        !(g_pspecs[index].flags & (kUi | kReserved)))
+        p->wakeWorker();
+}
 
 VstIntPtr vavraDispatcher(AEffect* e, VstInt32 opcode, VstInt32 index, VstIntPtr value, void* ptr, float opt)
 {
+    auto* p = static_cast<VavraPlugin*>(e->object);
+    if (p) {
+        if (opcode == effStopProcess || (opcode == effMainsChanged && !value)) p->stopProcessing();
+        if (opcode == effStartProcess) p->startProcessing();
+        if (opcode == effSetBlockSize && value > 0) p->hostBlockSize(value);
+    }
     if (opcode == effSetChunk && e->object && ptr && value > 0)
     {
-        VavraPlugin* p = static_cast<VavraPlugin*>(e->object);
         if (value >= 4 && std::memcmp(ptr, "MPCP", 4) == 0)
         {
             p->loading_.store(true);
-            const VstIntPtr r = g_origDispatcher(e, opcode, index, value, ptr, opt);
+            const VstIntPtr r = mpc::detail::dispatcher(e, opcode, index, value, ptr, opt);
             p->loading_.store(false);
             p->requestResync();
             return r;
         }
         return p->loadLegacy(static_cast<const char*>(ptr), (size_t)value) ? 1 : 0;
     }
-    return g_origDispatcher(e, opcode, index, value, ptr, opt);
+    const VstIntPtr result = mpc::detail::dispatcher(e, opcode, index, value, ptr, opt);
+    if (p && opcode == effSetProgram) p->wakeWorker();
+    return result;
 }
 } // namespace
 
@@ -772,7 +980,9 @@ extern "C" MPC_EXPORT AEffect* VSTPluginMain(audioMasterCallback host)
 {
     if (host != nullptr && host(nullptr, audioMasterVersion, 0, 0, nullptr, 0.0f) == 0) return nullptr;   // host is VST1 only
     AEffect* e = mpc::detail::createEffect(new VavraPlugin(), host);
-    if (e && !g_origDispatcher) g_origDispatcher = e->dispatcher;
-    if (e) e->dispatcher = vavraDispatcher;
+    if (e) {
+        e->dispatcher = vavraDispatcher;
+        e->setParameter = vavraSetParameter;
+    }
     return e;
 }

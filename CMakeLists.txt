@@ -9,7 +9,8 @@ endif()
 
 # Everything hidden, no STB_GNU_UNIQUE symbols: vavra.so must be unloadable (glibc pins a DSO exporting a UNIQUE symbol
 # NODELETE) and export nothing but VSTPluginMain. build.sh merges the libraries below into one archive.
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fvisibility=hidden -fvisibility-inlines-hidden -fno-gnu-unique")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fvisibility=hidden -fvisibility-inlines-hidden")
+add_compile_options("$<$<COMPILE_LANG_AND_ID:CXX,GNU>:-fno-gnu-unique>")
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fvisibility=hidden")
 
 # gearmulator pieces the microQ emulation needs (vendored in src/gearmulator, see src/VENDORED.md)
@@ -21,6 +22,21 @@ add_subdirectory(${GM}/cpu/dsp56300/asmjit ${CMAKE_BINARY_DIR}/asmjit)
 add_subdirectory(${GM}/cpu/dsp56300/vtuneSdk ${CMAKE_BINARY_DIR}/vtuneSdk)
 add_subdirectory(${GM}/cpu/dsp56300/dsp56kBase ${CMAKE_BINARY_DIR}/dsp56kBase)
 add_subdirectory(${GM}/cpu/dsp56300/dsp56kEmu ${CMAKE_BINARY_DIR}/dsp56kEmu)
+option(VAVRA_SMALL_DSP_RINGS "Use 4096-frame DSP audio rings" ON)
+set(VAVRA_DSP_RING_FRAMES "" CACHE STRING "Override the DSP audio ring depth (2048, 4096 or 32768)")
+if(NOT VAVRA_DSP_RING_FRAMES STREQUAL "" AND NOT VAVRA_DSP_RING_FRAMES MATCHES "^(2048|4096|32768)$")
+  message(FATAL_ERROR "VAVRA_DSP_RING_FRAMES must be 2048, 4096, 32768 or empty")
+endif()
+if(VAVRA_DSP_RING_FRAMES)
+  set(vavra_dsp_ring_frames "${VAVRA_DSP_RING_FRAMES}")
+elseif(VAVRA_SMALL_DSP_RINGS)
+  set(vavra_dsp_ring_frames 4096)
+else()
+  set(vavra_dsp_ring_frames 32768)
+endif()
+option(VAVRA_COMPACT_DSP_FRAMES "Store the two common DSP audio slots together" OFF)
+target_compile_definitions(dsp56kEmu PUBLIC VAVRA_DSP_RING_FRAMES=${vavra_dsp_ring_frames}
+  $<$<BOOL:${VAVRA_COMPACT_DSP_FRAMES}>:VAVRA_COMPACT_DSP_FRAMES>)
 add_subdirectory(${GM}/framework/baseLib ${CMAKE_BINARY_DIR}/baseLib)
 add_subdirectory(${GM}/3rdparty/libresample ${CMAKE_BINARY_DIR}/libresample)
 add_subdirectory(${GM}/framework/synthLib ${CMAKE_BINARY_DIR}/synthLib)
@@ -29,7 +45,7 @@ add_subdirectory(${GM}/cpu/mc68k ${CMAKE_BINARY_DIR}/mc68k)
 target_include_directories(68kEmu PUBLIC ${GM}/cpu)
 add_subdirectory(${GM}/framework/hardwareLib ${CMAKE_BINARY_DIR}/hardwareLib)
 add_subdirectory(${GM}/waldi/common/wLib ${CMAKE_BINARY_DIR}/wLib)
-add_subdirectory(${GM}/waldi/microq/mqLib ${CMAKE_BINARY_DIR}/mqLib)
+add_subdirectory(${GM}/waldi/common/mqLib ${CMAKE_BINARY_DIR}/mqLib)
 
 # The engine: src/dsp's glue, in-process. build.sh links it with wrapper/vst2_wrap.c into vavra.so.
 # MPC_VST: checkout of mpc-vst-plugins (wrapper/engine.h)
@@ -37,8 +53,45 @@ if(NOT MPC_VST)
   set(MPC_VST $ENV{HOME}/mpc-vst-plugins)
 endif()
 add_library(vavra_dsp STATIC src/dsp/vavra_engine.cpp)
-target_include_directories(vavra_dsp PUBLIC ${GM}/framework ${GM}/cpu ${GM}/cpu/dsp56300 ${GM}/waldi/common ${GM}/waldi/microq src/dsp ${MPC_VST}/wrapper)
+target_include_directories(vavra_dsp PUBLIC ${GM}/framework ${GM}/cpu ${GM}/cpu/dsp56300 ${GM}/waldi/common src/dsp ${MPC_VST}/wrapper)
 target_link_libraries(vavra_dsp PUBLIC mqLib wLib hardwareLib 68kEmu synthLib baseLib)
+
+set(MPC_SDK "${CMAKE_CURRENT_SOURCE_DIR}/vendor/mpc-plugin-builder-sdk" CACHE PATH "MPC Plugin SDK checkout")
+option(VAVRA_BETA "Build the side-by-side beta identity" OFF)
+set(VAVRA_VERSION 10200 CACHE STRING "Numeric VST plugin version")
+add_library(vavra_plugin MODULE EXCLUDE_FROM_ALL src/VavraPlugin.cpp)
+set_target_properties(vavra_plugin PROPERTIES PREFIX "" OUTPUT_NAME "vavra")
+target_include_directories(vavra_plugin PRIVATE "${MPC_SDK}/framework")
+target_link_libraries(vavra_plugin PRIVATE vavra_dsp pthread ${CMAKE_DL_LIBS} m)
+target_compile_definitions(vavra_plugin PRIVATE VAVRA_VERSION=${VAVRA_VERSION} $<$<BOOL:${VAVRA_BETA}>:VAVRA_BETA>)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER MATCHES "(^|/)zig([.]exe)?$")
+  target_compile_definitions(vavra_plugin PRIVATE VAVRA_ZIG_DSO_FINALIZE)
+endif()
+target_compile_options(vavra_plugin PRIVATE -Wall -Wextra -ffunction-sections -fdata-sections
+  $<$<CONFIG:Release>:-O2>
+  $<$<CXX_COMPILER_ID:GNU>:-Wno-format-truncation>)
+if(CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64" AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  target_compile_options(vavra_plugin PRIVATE -mcpu=cortex-a76)
+endif()
+set_property(TARGET vavra_plugin APPEND PROPERTY LINK_DEPENDS "${MPC_SDK}/tools/exports.map")
+target_link_options(vavra_plugin PRIVATE -Wl,--gc-sections
+  "-Wl,--version-script=${MPC_SDK}/tools/exports.map"
+  $<$<CXX_COMPILER_ID:GNU>:-Wl,--exclude-libs,ALL>
+  $<$<CXX_COMPILER_ID:GNU>:-static-libstdc++>
+  $<$<CXX_COMPILER_ID:GNU>:-static-libgcc>)
 
 add_executable(vavra_engine_test test/engine_test.cpp)
 target_link_libraries(vavra_engine_test PRIVATE vavra_dsp)
+
+add_executable(vavra_ram_test EXCLUDE_FROM_ALL test/ram_test.cpp)
+target_link_libraries(vavra_ram_test PRIVATE dsp56kEmu)
+
+add_executable(vavra_bounce_test EXCLUDE_FROM_ALL test/bounce_test.cpp)
+target_include_directories(vavra_bounce_test PRIVATE src "${MPC_SDK}/framework")
+target_link_libraries(vavra_bounce_test PRIVATE ${CMAKE_DL_LIBS})
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(vavra_perf_test EXCLUDE_FROM_ALL test/perf_test.cpp)
+  target_include_directories(vavra_perf_test PRIVATE "${MPC_SDK}/tools/host-sim" "${MPC_SDK}/framework")
+  target_link_libraries(vavra_perf_test PRIVATE pthread ${CMAKE_DL_LIBS})
+endif()

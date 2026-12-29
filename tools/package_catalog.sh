@@ -2,23 +2,27 @@
 # The release zips, from the release build (build/sdk/"sd88me - VST - Vavra", made by ./build-sdk.sh):
 #   dist/Vavra-<ver>-mpc-aarch64.zip   install.sh / uninstall.sh (MPC.settings) for 64-bit MPCs, made by mpc-vst-plugins' tools/release.py;
 #                                      it upgrades a 0.1.0 install in place
-#   dist/Vavra-<ver>-mpc-sdk.zip       the plugin folder for "VST2 Plugins" (tools/sdk_zip.py)
+#   dist/Vavra-<ver>-mpc-sdk.zip       the same build in its native "VST2 Plugins" folder
 #   dist/Vavra-<ver>-SHA256SUMS.txt
 # As in 0.1.0 the .so is vavra.so at the folder root (plugin.json names it, so the plugin finds its folder and vavra/ beside it).
 # User data, kept on upgrade and uninstall: vavra/roms (your ROM), vavra/banks (your sound sets), vavra/favourites.dat, vavra/sounds.dat
 # (the ROM's sound names, read once), vavra-skin.txt (microQ / Dark Blue / Phoenix). No ROM or sound set is ever packed.
-# MPC_VST: mpc-vst-plugins with tools/release.py and tools/sdk_zip.py.
+# MPC_VST: mpc-vst-plugins with tools/release.py and tools/catalog_check.py.
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
-MPC_VST="${MPC_VST:-$HOME/mpc-vst-plugins-postlaunch}"
-[ -f "$MPC_VST/tools/release.py" ] && [ -f "$MPC_VST/tools/sdk_zip.py" ] || { echo "need mpc-vst-plugins with tools/sdk_zip.py (MPC_VST)" >&2; exit 1; }
+MPC_VST="${MPC_VST:-$HOME/mpc-vst-plugins}"
+[ -f "$MPC_VST/tools/release.py" ] && [ -f "$MPC_VST/tools/catalog_check.py" ] || { echo "need the mpc-vst-plugins release tools (MPC_VST)" >&2; exit 1; }
+MPC_VST="$(cd "$MPC_VST" && pwd)"
+cd "$here"
 DIR="sd88me - VST - Vavra"; SRC="$here/build/sdk/$DIR"
 [ -f "$SRC/VST/vavra-arm64.so" ] || { echo "missing $SRC: run ./build-sdk.sh first" >&2; exit 1; }
 VER=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$SRC/plugin.json")
+[ -z "${1:-}" ] || [ "$VER" = "$1" ] || { echo "built version $VER does not match $1" >&2; exit 1; }
+python3 "$here/tools/validate_sdk.py" --public "$SRC"
 python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); sys.exit(0 if m["uid"]=="VavQ" and "Beta" not in m["name"] else "not the release identity")' "$SRC/plugin.json"
 out="$here/dist"; mkdir -p "$out"
-st="$here/build/catalog/aarch64"; rm -rf "$st"; mkdir -p "$st/$DIR" "$st/extra"
-cp -r "$SRC/Plugin Skins" "$SRC/version.xml" "$st/$DIR/"
+st="build/catalog/aarch64"; rm -rf "$st"; mkdir -p "$st/$DIR" "$st/extra"
+cp -r "$SRC/Plugin Skins" "$SRC/version.xml" "$SRC/MPC-Plugin-SDK-LICENSE.txt" "$st/$DIR/"
 python3 - "$SRC/plugin.json" "$st/$DIR/plugin.json" <<'PY'
 import json, sys
 m = json.load(open(sys.argv[1]))
@@ -43,7 +47,7 @@ python3 "$MPC_VST/tools/release.py" --so "$st/vavra.so" --skin "$st/$DIR" --entr
 z=$(ls "$st/dist"/*.zip); cp "$z" "$out/Vavra-$VER-mpc-aarch64.zip"
 python3 "$here/tools/scrub_zip.py" "$out/Vavra-$VER-mpc-aarch64.zip"
 python3 "$MPC_VST/tools/catalog_check.py" "$out/Vavra-$VER-mpc-aarch64.zip" --catalog --require-portable --expect-id vavra --expect-repo sd88me/mpc-vst-vavra
-python3 "$MPC_VST/tools/sdk_zip.py" "$out/Vavra-$VER-mpc-sdk.zip" "$out/Vavra-$VER-mpc-aarch64.zip"
+(cd "$(dirname "$SRC")" && python3 -m zipfile -c "$out/Vavra-$VER-mpc-sdk.zip" "$DIR")
 for f in "$out/Vavra-$VER-mpc-aarch64.zip" "$out/Vavra-$VER-mpc-sdk.zip"; do   # last guard: no ROM-like file in either zip
   if python3 -I -m zipfile -l "$f" | grep -i -E '\.(bin|syx|rom)\b|\.mid\b|sounds\.dat|favourites' | grep -v PUT_; then echo "refusing: a user or ROM-like file in $f" >&2; exit 1; fi
 done

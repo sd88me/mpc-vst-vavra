@@ -34,6 +34,10 @@ APPENDED = [                     # (key, name, min, max, default, flags) appende
     ("skin_next", "Next Skin", 0, 1, 0, 1 | 4096 | 512),
 ]
 
+APPENDED.append(("init_sound", "INIT", 0, 1, 0, 1 | 512))
+
+APPENDED.append(("pad_fav_bank", "Pad Favourites", 0, 4, 0, 4096 | 512))
+
 keys = [p["key"] for p in P]
 popups = [k[:-len("__open")] for k in LOCK[len(keys):len(keys) + NPOP]]
 expect = keys + [k + "__open" for k in popups] + [a[0] for a in APPENDED]
@@ -120,6 +124,7 @@ for a in APPENDED:
 out += ["static const char *const g_popups[] = {%s};" % ", ".join(json.dumps(k) for k in popups)]
 out += ["", "static const PSpec g_pspecs[] = {"] + rows + ["};",
         "static const int kNumParams = %d;" % len(LOCK),
+        "static const int kPadFavBank = %d;" % LOCK.index("pad_fav_bank"),
         "static const int kNumEngineParams = %d;   // 0 .. this - 1 are the engine's keys" % len(P),
         "static const int kUiParam = %d;            // ui_open: 0 closed, k + 1 = pick-list of g_popups[k]" % len(P),
         "static const int kNumPopups = %d;" % len(popups),
@@ -134,5 +139,6 @@ out += ["", "static const PSpec g_pspecs[] = {"] + rows + ["};",
         "static const int kSkin = %d;               // the skin switch (kLocal, global)" % LOCK.index("skin"),
         "static const int kSkinNext = %d;           // SKIN: the next skin" % LOCK.index("skin_next"),
         "static const int kSkinCount = 3;", ""]
-open(os.path.join(ROOT, "src", "params_gen.h"), "w").write("\n".join(out))
+with open(os.path.join(ROOT, "src", "params_gen.h"), "w", encoding="utf-8", newline="\n") as header:
+    header.write("\n".join(out))
 print("src/params_gen.h: %d params (%d engine, ui_open, %d reserved, %d appended)" % (len(LOCK), len(P), len(popups) - 1, len(APPENDED)))
