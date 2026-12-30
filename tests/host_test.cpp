@@ -148,8 +148,8 @@ int main(int argc, char** argv)
     a->dispatcher(a, effGetEffectName, 0, 0, name, 0);
     CHECK(a->uniqueID == (VstInt32)0x56617651, "uid VavQ (%08x)", (unsigned)a->uniqueID);
     CHECK(!std::strcmp(name, VAVRA_EXPECT_NAME), "name \"%s\"", name);
-    CHECK(a->numParams == 632 && idx("init_sound") == 630 && idx("pad_fav_bank") == 631,
-          "632 parameters, with INIT and Pad Favourites appended (%d)", a->numParams);
+    CHECK(a->numParams == 631 && idx("init_sound") == 630,
+          "631 parameters, with INIT appended (%d)", a->numParams);
     const auto vendorVersion = a->dispatcher(a, effGetVendorVersion, 0, 0, nullptr, 0);
     CHECK(vendorVersion == VAVRA_EXPECT_VERSION, "version %ld (expected %d)",
           static_cast<long>(vendorVersion), VAVRA_EXPECT_VERSION);
